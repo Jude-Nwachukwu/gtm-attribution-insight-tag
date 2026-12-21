@@ -1232,54 +1232,92 @@ if (data.ddFirstClickConfigSettings) {
     if (hasLSData) localStorage.setItem(lsKey, lsVal);
   }
 
+  // --- Resolve the first-click record (patched: Kickflip Analytics, Dec 2026) ---
+  // The first-click cookie is shared across subdomains (cookie domain 'auto') but
+  // localStorage belongs to one origin. Previously, when the cookie existed but this
+  // origin had no localStorage copy, the merge below started from an empty object and
+  // wrote { click_identifiers } back over the cookie, deleting marketing_data.
+  // Now the record is read from the cookie first, then localStorage, and both copies
+  // are repaired from whichever one still holds marketing_data.
+  const hasMarketingData = function (rec) {
+    return getType(rec) === 'object' &&
+      getType(rec.marketing_data) === 'object' &&
+      Object.keys(rec.marketing_data).length > 0;
+  };
+
+  let cookieRecord;
+  if (existingFirstClick && useFirstClickSingle) {
+    const fcVal = getCookieValues(firstClickCookieName);
+    if (isValid(fcVal)) cookieRecord = JSON.parse(fcVal[0]);
+  } else if (existingFirstClick && useFirstClickSeparate) {
+    const sepTraffic = {};
+    const sepClicks = {};
+    Object.keys(trafficData).forEach(k => {
+      const v = getCookieValues(customFirstPrefix + k);
+      if (isValid(v)) sepTraffic[k] = v[0];
+    });
+    Object.keys(clickData).forEach(k => {
+      const v = getCookieValues(customFirstPrefix + k);
+      if (isValid(v)) sepClicks[k] = v[0];
+    });
+    cookieRecord = { marketing_data: sepTraffic, click_identifiers: sepClicks };
+  }
+  if (getType(cookieRecord) !== 'object') cookieRecord = undefined;
+
+  let lsRecord = hasLSData ? JSON.parse(lsVal) : undefined;
+  if (getType(lsRecord) !== 'object') lsRecord = undefined;
+
+  // Prefer whichever copy still has marketing_data; the cookie wins a tie.
+  let firstClickRecord;
+  if (hasMarketingData(cookieRecord)) firstClickRecord = cookieRecord;
+  else if (hasMarketingData(lsRecord)) firstClickRecord = lsRecord;
+  else firstClickRecord = cookieRecord || lsRecord;
+
   // --- Handle missing click identifiers if first-click attribution exists ---
-  if (existingFirstClick || hasLSData) {
-    let parsedFirstClick = hasLSData ? JSON.parse(lsVal) : {};
-    let existingClicks = parsedFirstClick.click_identifiers || {};
+  if (firstClickRecord) {
+    const cookieWasDamaged = useFirstClickSingle && !!cookieRecord &&
+      !hasMarketingData(cookieRecord) && hasMarketingData(firstClickRecord);
+    const lsWasMissingOrDamaged = !lsRecord ||
+      (!hasMarketingData(lsRecord) && hasMarketingData(firstClickRecord));
+
+    const existingClicks = getType(firstClickRecord.click_identifiers) === 'object'
+      ? firstClickRecord.click_identifiers : {};
+
+    // Keep click IDs held only in the other copy.
+    [cookieRecord, lsRecord].forEach(other => {
+      if (!other || other === firstClickRecord) return;
+      const otherClicks = getType(other.click_identifiers) === 'object' ? other.click_identifiers : {};
+      Object.keys(otherClicks).forEach(k => {
+        if (!isValid(existingClicks[k]) && isValid(otherClicks[k])) existingClicks[k] = makeString(otherClicks[k]);
+      });
+    });
 
     let newClickAdded = false;
     Object.keys(clickData).forEach(k => {
       if (!isValid(existingClicks[k]) && isValid(clickData[k])) {
-        // Create missing first-click click identifier cookie
         if (useFirstClickSeparate) {
           setCookie(customFirstPrefix + k, makeString(clickData[k]), firstClickOptions);
-        } else if (useFirstClickSingle) {
-          existingClicks[k] = makeString(clickData[k]);
         }
         existingClicks[k] = makeString(clickData[k]);
         newClickAdded = true;
       }
     });
+    firstClickRecord.click_identifiers = existingClicks;
+    if (!isValid(firstClickRecord.data_point_source)) {
+      firstClickRecord.data_point_source = 'dd gtm custom tag template (first-click)';
+    }
 
-    // Update LS and combined cookie if new identifiers added
-    if (newClickAdded) {
-      parsedFirstClick.click_identifiers = existingClicks;
-      localStorage.setItem(lsKey, JSON.stringify(parsedFirstClick));
-      if (useFirstClickSingle) {
-        setCookie(firstClickCookieName, JSON.stringify(parsedFirstClick), firstClickOptions);
-      }
+    // Write back only when something changed or a copy needs repairing.
+    if (newClickAdded || lsWasMissingOrDamaged) {
+      localStorage.setItem(lsKey, JSON.stringify(firstClickRecord));
+    }
+    if (useFirstClickSingle && (newClickAdded || cookieWasDamaged)) {
+      setCookie(firstClickCookieName, JSON.stringify(firstClickRecord), firstClickOptions);
     }
   }
 
   // --- Load actual first-click data for Data Layer push ---
-  let parsedFirstClickData;
-  if (hasLSData) {
-    parsedFirstClickData = JSON.parse(lsVal);
-  } else if (existingFirstClick && useFirstClickSingle) {
-    const val = getCookieValues(firstClickCookieName);
-    if (isValid(val)) parsedFirstClickData = JSON.parse(val);
-  } else if (existingFirstClick && useFirstClickSeparate) {
-    const traffic = {};
-    const keys = Object.keys(trafficData);
-    keys.forEach(k => {
-      const val = getCookieValues(customFirstPrefix + k);
-      if (isValid(val)) traffic[k] = val;
-    });
-    parsedFirstClickData = {
-      marketing_data: traffic,
-      data_point_source: 'DD GTM Attribution Insight Tag template'
-    };
-  }
+  let parsedFirstClickData = firstClickRecord;
 
   if (!parsedFirstClickData) {
     parsedFirstClickData = {
