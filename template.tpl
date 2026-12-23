@@ -1125,11 +1125,27 @@ function storeCookie(key, val) {
   const cookieVal = useSeparateCookies ? makeString(val) : JSON.stringify(localData);
   setCookie(finalName, cookieVal, setOptions);
 }
+// -- Has the value changed compared with what the cookie already holds? --
+function cookieHasChanged(name, val) {
+  const existing = getCookieValues(name);
+  return !isValid(existing) || existing[0] !== val;
+}
+
+// Saving a cookie always restarts its lifespan, so when "Refresh the cookie's lifespan"
+// is unticked, cookies are only saved if the traffic information is new or different.
 if (useSeparateCookies) {
-  Object.keys(trafficData).forEach(k => storeCookie(k, trafficData[k]));
-  Object.keys(clickData).forEach(k => storeCookie(k, clickData[k]));
+  const allData = Object.keys(trafficData).map(k => [k, trafficData[k]])
+    .concat(Object.keys(clickData).map(k => [k, clickData[k]]));
+  // The separate cookies are treated as one set, so they all expire together.
+  const dataChanged = allData.some(item => cookieHasChanged(customPrefix + item[0], makeString(item[1])));
+  if (refreshLifespan || dataChanged) {
+    allData.forEach(item => storeCookie(item[0], item[1]));
+  }
 } else {
-  setCookie(cookieName, JSON.stringify(localData), setOptions);
+  const cookieVal = JSON.stringify(localData);
+  if (refreshLifespan || cookieHasChanged(cookieName, cookieVal)) {
+    setCookie(cookieName, cookieVal, setOptions);
+  }
 }
 
 // -- Local Storage Logic --
@@ -1215,8 +1231,8 @@ if (data.ddFirstClickConfigSettings) {
       }
       localStorage.setItem(lsKey, JSON.stringify(firstClickData));
     }
-  } else {
-    // Extend expiration if first-click cookie exists
+  } else if (refreshLifespan) {
+    // Extend expiration only if the user ticked the refresh option
     if (useFirstClickSeparate) {
       const keys = Object.keys(trafficData).concat(Object.keys(clickData));
       for (let i = 0; i < keys.length; i++) {
@@ -1232,54 +1248,100 @@ if (data.ddFirstClickConfigSettings) {
     if (hasLSData) localStorage.setItem(lsKey, lsVal);
   }
 
-  // --- Handle missing click identifiers if first-click attribution exists ---
-  if (existingFirstClick || hasLSData) {
-    let parsedFirstClick = hasLSData ? JSON.parse(lsVal) : {};
-    let existingClicks = parsedFirstClick.click_identifiers || {};
+  // --- Resolve the first-click record ---
+  // Bug found and fix recommended by Daniel Perry-Reed by Kickflip Analytics
+  // The first-click cookie can be shared across subdomains, but LocalStorage cannot.
+  // So read BOTH copies and keep the one that still holds marketing_data.
+  const getObject = function (val) {
+    return getType(val) === 'object' ? val : {};
+  };
+  const hasMarketingData = function (rec) {
+    return !!rec && Object.keys(getObject(rec.marketing_data)).length > 0;
+  };
 
-    let newClickAdded = false;
-    Object.keys(clickData).forEach(k => {
-      if (!isValid(existingClicks[k]) && isValid(clickData[k])) {
-        // Create missing first-click click identifier cookie
-        if (useFirstClickSeparate) {
-          setCookie(customFirstPrefix + k, makeString(clickData[k]), firstClickOptions);
-        } else if (useFirstClickSingle) {
-          existingClicks[k] = makeString(clickData[k]);
-        }
-        existingClicks[k] = makeString(clickData[k]);
-        newClickAdded = true;
-      }
+  // Read the cookie copy
+  let cookieRecord;
+  if (existingFirstClick && useFirstClickSingle) {
+    const fcVal = getCookieValues(firstClickCookieName);
+    if (isValid(fcVal)) cookieRecord = JSON.parse(fcVal[0]);
+  } else if (existingFirstClick && useFirstClickSeparate) {
+    // Look for every enabled data point, not only those seen on this visit
+    const sepTraffic = {};
+    const sepClicks = {};
+    const clickKeys = Object.keys(clickIdentifiers).filter(k => clickIdentifiers[k])
+      .concat(customClickIdRows.map(row => row.ddCustomClickIdentifierURLKey).filter(k => isValid(k)));
+    Object.keys(trafficData).forEach(k => {
+      const val = getCookieValues(customFirstPrefix + k);
+      if (isValid(val)) sepTraffic[k] = val[0];
     });
+    clickKeys.forEach(k => {
+      const val = getCookieValues(customFirstPrefix + k);
+      if (isValid(val)) sepClicks[k] = val[0];
+    });
+    cookieRecord = { marketing_data: sepTraffic, click_identifiers: sepClicks };
+  }
+  if (getType(cookieRecord) !== 'object') cookieRecord = undefined;
 
-    // Update LS and combined cookie if new identifiers added
-    if (newClickAdded) {
-      parsedFirstClick.click_identifiers = existingClicks;
-      localStorage.setItem(lsKey, JSON.stringify(parsedFirstClick));
-      if (useFirstClickSingle) {
-        setCookie(firstClickCookieName, JSON.stringify(parsedFirstClick), firstClickOptions);
-      }
+  // Read the LocalStorage copy
+  let lsRecord = hasLSData ? JSON.parse(lsVal) : undefined;
+  if (getType(lsRecord) !== 'object') lsRecord = undefined;
+
+  // Prefer whichever copy still has marketing_data; the cookie wins a tie
+  let firstClickRecord = cookieRecord || lsRecord;
+  if (hasMarketingData(cookieRecord)) firstClickRecord = cookieRecord;
+  else if (hasMarketingData(lsRecord)) firstClickRecord = lsRecord;
+
+  // --- Handle missing click identifiers and repair either copy ---
+  if (firstClickRecord) {
+    // Build a NEW record so the saved cookie and LocalStorage copies are never changed in place.
+    // Click IDs are added in this order, only where still missing: the chosen copy's own,
+    // the other copy's, then this visit's.
+    const existingClicks = {};
+    const clickSourcesToMerge = [
+      getObject(firstClickRecord.click_identifiers),
+      getObject(cookieRecord && cookieRecord.click_identifiers),
+      getObject(lsRecord && lsRecord.click_identifiers),
+      clickData
+    ];
+    clickSourcesToMerge.forEach(clicks => {
+      Object.keys(clicks).forEach(k => {
+        if (!isValid(existingClicks[k]) && isValid(clicks[k])) existingClicks[k] = makeString(clicks[k]);
+      });
+    });
+    firstClickRecord = {
+      marketing_data: getObject(firstClickRecord.marketing_data),
+      click_identifiers: existingClicks,
+      data_point_source: isValid(firstClickRecord.data_point_source)
+        ? firstClickRecord.data_point_source
+        : 'dd gtm custom tag template (first-click)'
+    };
+
+    // Is a saved copy missing, damaged or behind on click IDs?
+    const needsUpdate = function (copy) {
+      if (!copy) return true;
+      if (!hasMarketingData(copy) && hasMarketingData(firstClickRecord)) return true;
+      const copyClicks = getObject(copy.click_identifiers);
+      return Object.keys(existingClicks).some(k => !isValid(copyClicks[k]));
+    };
+
+    // Write back only what needs it
+    if (needsUpdate(lsRecord)) {
+      localStorage.setItem(lsKey, JSON.stringify(firstClickRecord));
+    }
+    if (useFirstClickSingle && needsUpdate(cookieRecord)) {
+      setCookie(firstClickCookieName, JSON.stringify(firstClickRecord), firstClickOptions);
+    } else if (useFirstClickSeparate) {
+      const cookieClicks = getObject(cookieRecord && cookieRecord.click_identifiers);
+      Object.keys(existingClicks).forEach(k => {
+        if (!isValid(cookieClicks[k])) {
+          setCookie(customFirstPrefix + k, makeString(existingClicks[k]), firstClickOptions);
+        }
+      });
     }
   }
 
-  // --- Load actual first-click data for Data Layer push ---
-  let parsedFirstClickData;
-  if (hasLSData) {
-    parsedFirstClickData = JSON.parse(lsVal);
-  } else if (existingFirstClick && useFirstClickSingle) {
-    const val = getCookieValues(firstClickCookieName);
-    if (isValid(val)) parsedFirstClickData = JSON.parse(val);
-  } else if (existingFirstClick && useFirstClickSeparate) {
-    const traffic = {};
-    const keys = Object.keys(trafficData);
-    keys.forEach(k => {
-      const val = getCookieValues(customFirstPrefix + k);
-      if (isValid(val)) traffic[k] = val;
-    });
-    parsedFirstClickData = {
-      marketing_data: traffic,
-      data_point_source: 'DD GTM Attribution Insight Tag template'
-    };
-  }
+  // --- First-click data for the Data Layer push ---
+  let parsedFirstClickData = firstClickRecord;
 
   if (!parsedFirstClickData) {
     parsedFirstClickData = {
