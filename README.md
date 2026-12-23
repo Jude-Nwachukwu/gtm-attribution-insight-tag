@@ -133,7 +133,11 @@ Enable checkboxes to capture:
 * **Use Last-Non Direct**: Enables last-non-direct model for source and medium
 
   * Automatically overridden by new UTMs, click identifiers, or valid referrers
-* **Refresh Lifespan on Each Execution**: Resets cookie lifespan each time tag is fired
+* **Refresh the cookie's lifespan with each tag execution**: When ticked, the cookie countdown restarts every time the tag fires. When unticked, cookies are only saved again when the stored traffic details change, so they expire on schedule.
+
+  * Browsers can't edit a cookie and keep its old expiry date, so saving a cookie always restarts its countdown. If the details change, the countdown restarts.
+  * In separate-cookie mode, the cookies are treated as one set and are saved together, so they expire together.
+  * This setting also controls whether first-click cookies are renewed each time the tag fires.
 
 ### 🔹 Local Storage and Data Layer
 
@@ -242,6 +246,21 @@ If **LocalStorage** contains valid first-click data but cookies are missing, the
 
 ---
 
+### 🔹 Repairing First-Click Data Across Subdomains  
+
+When the cookie domain is left on automatic, the first-click cookie is shared across subdomains (for example `www.example.com` and `shop.example.com`), but LocalStorage is not. LocalStorage is also cleared by some browsers (Safari, for example) after a period of inactivity.
+
+To protect your first-click data, the tag reads **both** the cookie and LocalStorage on every run:
+
+- It keeps whichever copy still holds the **marketing data** (source, medium, campaign, etc.). If both do, the cookie is used.
+- If a copy is missing, empty of marketing data, or behind on click identifiers, it is repaired from the other one.
+- Saved copies are compared against the rebuilt record, so both are updated whenever either is out of date.
+- Existing values are never overwritten by newer traffic.
+
+If marketing data is missing from **both** copies, it can't be recovered. The tag will not invent first-click data from the current visit.
+
+---
+
 ### 🔹 Updating Missing Click Identifiers  
 
 If first-click attribution data already exists (e.g., from a prior session) but some click identifiers weren’t initially captured, the tag automatically checks for missing identifiers on each page load.  
@@ -252,9 +271,13 @@ When it detects new valid identifiers, they’re added to:
 
 This ensures your **first-click record remains complete** without losing prior stored data.  
 
+Click identifiers are only added where one is **missing**. A click identifier already stored in the first-click record is never replaced by a newer one, and the first-click source, medium and campaign are never changed.
+
+> **Note:** A click identifier added on a later visit belongs to that later visit, not to the original first click. The last-click cookie always holds the latest click identifiers.
+
 ---
 
-### 🔹Enabgle Data Layer Behavior  
+### 🔹 Data Layer Behavior  
 
 The **Data Layer push** follows a clear logic:  
 
@@ -282,6 +305,24 @@ Only **marketing_data** from the first-click record is pushed —
 **click identifiers** remain accessible only via **browser cookies** or **LocalStorage**,  
 preventing unnecessary bloating of the Data Layer and avoiding potential confusion in downstream analytics.  
 
+
+---
+## 📝 Good to Know
+
+- **Cookie expiry and LocalStorage:** LocalStorage has no expiry date. With **Also store traffic data in LocalStorage** or first-click attribution enabled, details can come back from LocalStorage after the cookie has expired.
+- **Adding a click identifier restarts the countdown:** Saving a first-click cookie always restarts its expiry, so adding a missing click identifier (or repairing a cookie) renews that first-click cookie, even with the refresh option unticked.
+- **Upgrading:** Earlier versions renewed cookies on every run whether or not the refresh option was ticked. Now, unticked means cookies expire on schedule, so expect shorter-lived cookies on setups that never ticked it.
+
+---
+## 🛠️ Fixes and Credits
+
+**First-click subdomain and click identifier fix**
+
+- Fixed first-click data (source, medium, campaign) being lost when the first-click cookie was shared across subdomains but LocalStorage wasn't, or after the browser cleared LocalStorage.
+- Fixed a case where click identifiers from a later visit were added to LocalStorage but not to the first-click cookie, in both single and separate cookie modes.
+- Fixed the **Refresh the cookie's lifespan with each tag execution** option, which was not being applied.
+
+*Bug Identified and Fix Solution Recommended by Daniel Perry-Reed by Kickflip Analytics*
 
 ---
 ## 💼 Use Cases
